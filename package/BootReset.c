@@ -15,6 +15,11 @@
 
 // Physical windows from the sheng devicetree (spmi@c400000 reg, reg-names core/chnls/obsrvr/cnfg).
 enum {SpmiCore = 0xc400000, SpmiCoreSize = 0x3000, SpmiObsrvr = 0xc440000, SpmiChnls = 0xc500000, SpmiCnfg = 0xc42d000, SpmiCnfgSize = 0x4000};
+static uint64_t boot_reset_page_size(void) {return (uint64_t)PAGE_SIZE;}
+static uint64_t boot_reset_page_round(uint64_t size) {
+  const uint64_t mask = boot_reset_page_size() - 1u;
+  return (size + mask) & ~mask;
+}
 enum {PsciVersion = 0x84000000u, PsciFeatures = 0x8400000au, PsciSystemReset = 0x84000009u, PsciSystemReset2_32 = 0x84000012u,
       PsciSystemReset2_64 = 0xc4000012u};
 
@@ -36,7 +41,6 @@ static uint64_t psci(uint64_t fid, uint64_t a1) {
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 static int platform_off_available, platform_reset_available;
-static void boot_reset_clear_bootloader(void);
 static int platform_power_invoke(uint32_t fid) {
   const int64_t status = (int64_t)psci(fid, 0);
   // A completed PSCI transition never returns to this kernel.
@@ -46,9 +50,6 @@ static int platform_power_invoke(uint32_t fid) {
 static int platform_halt_restart(unsigned type) {
   IOLog("[power] platform request %u off=%d reset=%d\n", type,
         platform_off_available, platform_reset_available);
-  if (type == kPERestartCPU || type == kPEHaltCPU) {
-    boot_reset_clear_bootloader();
-  }
   return boot_power_dispatch(type, platform_off_available, platform_reset_available,
                              platform_power_invoke);
 }
@@ -71,32 +72,39 @@ static volatile uint32_t *map(uint64_t phys, uint64_t size) {return (volatile ui
 struct reset_maps {
   struct br_arbiter a;
   struct br_found f;
-  volatile uint32_t *obs, *chn;
-  uint64_t obs_size, chn_size;
+  volatile uint32_t *core_map, *cnfg_map, *obs, *chn;
+  uint64_t core_size, cnfg_size, obs_size, chn_size;
   int find;   // br_find's result, -1 before it ran
 };
 static void unmap_all(struct reset_maps *m) {
-  if (m->a.core) ml_io_unmap((vm_offset_t)m->a.core, SpmiCoreSize);
-  if (m->a.cnfg) ml_io_unmap((vm_offset_t)m->a.cnfg, SpmiCnfgSize);
+  if (m->core_map) ml_io_unmap((vm_offset_t)m->core_map, (vm_size_t)m->core_size);
+  if (m->cnfg_map) ml_io_unmap((vm_offset_t)m->cnfg_map, (vm_size_t)m->cnfg_size);
   if (m->obs) ml_io_unmap((vm_offset_t)m->obs, (vm_size_t)m->obs_size);
   if (m->chn) ml_io_unmap((vm_offset_t)m->chn, (vm_size_t)m->chn_size);
   memset(m, 0, sizeof *m);
 }
 // Maps the arbiter, finds the SDAM's APID and maps its observer (and, when asked, read/write) channels. 0 = ready.
 static int open_maps(struct reset_maps *m, int want_write) {
+  const uint64_t mask = boot_reset_page_size() - 1u;
+  const uint64_t cnfg_off = (uint64_t)SpmiCnfg & mask;
+  const uint64_t cnfg_base = (uint64_t)SpmiCnfg & ~mask;
   memset(m, 0, sizeof *m);
   m->find = -1;
   m->a.ee = 0;   // qcom,ee = <0>
-  m->a.core = map(SpmiCore, SpmiCoreSize);
-  m->a.cnfg = map(SpmiCnfg, SpmiCnfgSize);
-  if (!m->a.core || !m->a.cnfg) return 1;
+  m->core_size = boot_reset_page_round(SpmiCoreSize);
+  m->cnfg_size = boot_reset_page_round(cnfg_off + SpmiCnfgSize);
+  m->core_map = map(SpmiCore, m->core_size);
+  m->cnfg_map = map(cnfg_base, m->cnfg_size);
+  if (!m->core_map || !m->cnfg_map) return 1;
+  m->a.core = m->core_map;
+  m->a.cnfg = (volatile uint32_t *)((volatile uint8_t *)m->cnfg_map + cnfg_off);
   m->find = br_find(&m->a, &m->f);
   if (m->find) return 2;
-  m->obs_size = ((uint64_t)BR_OBS_APID_STRIDE * ((uint64_t)m->f.apid + 1) + 0xfff) & ~0xfffull;
+  m->obs_size = boot_reset_page_round((uint64_t)BR_OBS_APID_STRIDE * ((uint64_t)m->f.apid + 1));
   m->obs = map(SpmiObsrvr, m->obs_size);
   if (!m->obs) return 3;
   if (want_write) {
-    m->chn_size = (uint64_t)BR_CHNL_APID_STRIDE * ((uint64_t)m->f.apid + 1);
+    m->chn_size = boot_reset_page_round((uint64_t)BR_CHNL_APID_STRIDE * ((uint64_t)m->f.apid + 1));
     m->chn = map(SpmiChnls, m->chn_size);
     if (!m->chn) return 4;
   }
@@ -120,17 +128,6 @@ int boot_reset_probe(char *text, unsigned cap) {
   return writable ? 0 : 1;
 }
 
-// Persistent single-page SPMI write channel for lock-free reboot-reason clear on clean restart/shutdown.
-static volatile uint32_t *saved_sdam_chn;
-static uint8_t saved_normal_cell;
-
-static void boot_reset_clear_bootloader(void) {
-  if (!saved_sdam_chn) return;
-  saved_sdam_chn[BR_WDATA0 / 4] = saved_normal_cell;
-  saved_sdam_chn[BR_CMD / 4] = br_cmd(BR_OP_EXT_WRITEL, BR_REBOOT_CELL, 0);
-  (void)br_wait(saved_sdam_chn);
-}
-
 // Writes "bootloader" into the reboot-reason cell and verifies it, without restarting. Done once early in an unattended run, it sends every
 // later restart to fastboot: the timed one below, a watchdog bite, or a long press of the power key.
 int boot_reset_mark_bootloader(char *text, unsigned cap) {
@@ -140,11 +137,6 @@ int boot_reset_mark_bootloader(char *text, unsigned cap) {
   if (rc) {snprintf(text, cap, "mark refused: open=%d find=%d", rc, m.find); unmap_all(&m); return rc;}
   if (m.f.owner != m.a.ee) {snprintf(text, cap, "mark refused: apid %d is owned by EE %d", m.f.apid, m.f.owner); unmap_all(&m); return 5;}
   rc = br_set_bootloader(m.obs, m.chn, &m.a, m.f.apid, &before, &after);
-  if (!rc && !saved_sdam_chn) {
-    saved_normal_cell = (uint8_t)(before & ~BR_REBOOT_MASK);
-    saved_sdam_chn = (volatile uint32_t *)ml_io_map(
-        (vm_offset_t)(SpmiChnls + (uint64_t)BR_CHNL_APID_STRIDE * (uint64_t)m.f.apid), 0x1000);
-  }
   snprintf(text, cap, "mark: cell %02x -> %02x rc=%d", before, after, rc);
   unmap_all(&m);
   return rc ? 10 + rc : 0;
